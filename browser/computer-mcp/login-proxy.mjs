@@ -9,13 +9,13 @@
 // use_login). It is typed into the page that is open, only where that page's
 // origin is one of the login's sites, and sent off; a password still in its
 // field after that is cleared, since the page's snapshot shows it. From then on
-// the password is taken out of everything Playwright MCP answers.
+// the password is taken out of everything Playwright MCP answers and writes to files.
 //
 // What this doesn't do: an agent with a shell on the same computer can still get
 // at its own browser. It keeps the password out of the chat and from the model
 // provider, and from every site but the login's.
 import { spawn } from 'node:child_process'
-import { chmodSync, mkdirSync, realpathSync, rmSync } from 'node:fs'
+import { chmodSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
@@ -60,6 +60,30 @@ export function redactLine(line, hidden) {
   return JSON.stringify(message)
 }
 
+const TEXT_FILE = /\.(ya?ml|md|txt|log|json|html?|csv|js)$/i
+const MAX_TEXT_FILE = 20 * 1024 * 1024
+
+/** Takes `hidden` out of the text files Playwright MCP wrote since `since`: it answers
+ *  with a link to a page's snapshot, and a tool can be told a file name. */
+export function redactFiles(dir, hidden, since, linked = []) {
+  let names = []
+  try {
+    names = readdirSync(dir, { recursive: true }).map((name) => path.join(dir, name))
+  } catch { /* nothing written yet */ }
+  for (const file of new Set([...names, ...linked])) {
+    try {
+      const st = statSync(file)
+      if (!TEXT_FILE.test(file) || !st.isFile() || st.mtimeMs < since || st.size > MAX_TEXT_FILE) continue
+      const text = readFileSync(file, 'utf8')
+      const clean = hidden.reduce((t, s) => t.replaceAll(s, HIDDEN), text)
+      if (clean !== text) writeFileSync(file, clean)
+    } catch { /* gone, or not ours to read */ }
+  }
+}
+
+/** The files an answer links to. */
+const linksIn = (line) => [...line.matchAll(/\]\(([^()"\\]+)\)/g)].map((m) => path.resolve(m[1]))
+
 /** What a request must hold; throws on anything else. */
 export function parseLogin(text) {
   const m = JSON.parse(text)
@@ -70,75 +94,134 @@ export function parseLogin(text) {
 }
 
 // Runs inside Playwright MCP, on the open tab. It must stand on its own: only its
-// source text is sent. Element handles belong to one document, so a page that
-// navigates between the check of its origin and the typing gets nothing.
+// source text is sent.
+//
+// The page may be hostile. Nothing it could answer itself decides where a password goes:
+// the origin comes from the browser (frame.url()), and fields and attributes are read
+// by Playwright in a world of its own, never with evaluate(), whose code the page can
+// replace. Element handles belong to one document, so a page that navigates between the
+// check of its origin and the typing gets nothing.
 async function fillLogin(page, { sites, username, password }) {
-  const usable = async (list) => {
+  const originIn = (url) => /^https?:\/\/[^/?#\\]+/i.exec(url)?.[0].toLowerCase().replace(/^(https:.*):443$|^(http:.*):80$/, '$1$2') ?? ''
+  const attr = async (h, name) => (await h.getAttribute(name)) ?? ''
+  const usable = async (h) => await h.isVisible().catch(() => false) && await h.isEditable().catch(() => false)
+  const TEXT = ['', 'text', 'email', 'tel']
+  const NAMED = /user|login|e-?mail|identifier|account/i
+
+  /** The usable fields in `root`, in the page's order. */
+  const fieldsOf = async (root, selector) => {
     const out = []
-    for (const h of list) if (await h.isVisible().catch(() => false) && await h.isEditable().catch(() => false)) out.push(h)
+    for (const h of await root.$$(selector)) {
+      if (!await usable(h)) continue
+      const type = (await attr(h, 'type')).toLowerCase()
+      if (type !== 'password' && !TEXT.includes(type)) continue
+      out.push({ h, type, hint: (await attr(h, 'autocomplete')).toLowerCase(), name: `${await attr(h, 'name')} ${await attr(h, 'id')}`, value: await h.inputValue() })
+    }
     return out
   }
-  const originOf = (h) => h.evaluate(() => location.origin)
-  const USERNAME = ['input[autocomplete~="username" i]', 'input[type="email"]', 'input[autocomplete~="email" i]',
-    ...['user', 'login', 'email', 'mail'].flatMap((w) => [`input[name*="${w}" i]`, `input[id*="${w}" i]`])]
-    .map((s) => `${s}:not([type="password"]):not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"])`)
-  let elsewhere = ''
+  /** Where a form sends what is in it, '' where that can't be told. */
+  const targetOf = async (frame, form, button) => {
+    const here = originIn(frame.url())
+    const resolve = (raw, base) => {
+      const to = raw.replace(/[\t\n\r]/g, '').trim()
+      if (/^https?:\/\//i.test(to)) return originIn(to)
+      if (/^[\\/]{2}/.test(to)) return originIn(`${/^\w+:/.exec(base)?.[0]}//${to.slice(2)}`)
+      return /^(?!javascript:)[a-z][a-z0-9+.-]*:/i.test(to) ? '' : base
+    }
+    const action = (button && await attr(button, 'formaction')) || (form && await attr(form, 'action')) || ''
+    if (!action) return here // the page's own address, whatever its <base>
+    const base = await frame.$('base[href]')
+    return resolve(action, base ? resolve(await attr(base, 'href'), here) : here)
+  }
+  const buttonOf = async (form) => {
+    for (const s of ['button[type="submit" i], input[type="submit" i], input[type="image" i]', 'button:not([type])']) {
+      for (const h of form ? await form.$$(s) : []) if (await h.isVisible() && await h.isEnabled()) return h
+    }
+    return null
+  }
+
+  // Every form there is, and what is in none.
+  const forms = []
   for (const frame of page.frames()) {
-    let passwords, names
     try {
-      passwords = await usable(await frame.$$('input[type="password"]'))
-      names = []
-      for (const s of USERNAME) if (!names.length) names = await usable(await frame.$$(s))
-      if (!names.length && passwords.length) {
-        // The text field before the password, whatever it is called.
-        const before = await passwords[0].evaluateHandle((p) => [...(p.form ?? document).querySelectorAll('input:not([type]), input[type="text"], input[type="tel"]')]
-          .filter((i) => i.compareDocumentPosition(p) & Node.DOCUMENT_POSITION_FOLLOWING).pop() ?? null)
-        if (before.asElement()) names = await usable([before.asElement()])
-      }
-      if (!passwords.length && !names.length) continue
-      const origin = await originOf(passwords[0] ?? names[0])
-      if (!sites.includes(origin)) {
-        elsewhere = elsewhere || origin
-        continue
-      }
-      const hints = await Promise.all(passwords.map((h) => h.getAttribute('autocomplete')))
-      if (hints.some((a) => /current-password/i.test(a ?? '')) && hints.some((a) => /new-password/i.test(a ?? ''))) return { status: 'password_change', site: origin }
-      if (names.length) {
-        const there = await names[0].inputValue()
-        // Signing up, what the agent wrote there stays.
-        if (there !== username && (!there || passwords.length < 2)) await names[0].fill(username, { timeout: 5000 })
-      }
-      for (const h of passwords) {
-        if (!sites.includes(await originOf(h))) return { status: 'wrong_site', site: elsewhere }
-        await h.fill(password, { timeout: 5000 })
-      }
-      const last = passwords.at(-1) ?? names[0]
-      const button = (await last.evaluateHandle((e) => e.form?.querySelector('button[type="submit"], input[type="submit"], button:not([type])') ?? null)).asElement()
-      try {
-        if (button && await button.isVisible() && await button.isEnabled()) await button.click({ timeout: 5000, noWaitAfter: true })
-        else await last.press('Enter', { timeout: 5000, noWaitAfter: true })
-      } catch { /* the page may be gone already; what stayed is cleared below */ }
-      const holds = async (h) => { try { return await h.evaluate((e) => e.isConnected && e.value !== '') } catch { return false } }
-      let stayed = passwords
-      for (let i = 0; stayed.length && i < 32; i++) {
-        await page.waitForTimeout(250)
-        const still = []
-        for (const h of stayed) if (await holds(h)) still.push(h)
-        stayed = still
-      }
-      for (const h of stayed) {
-        try { await h.fill('', { timeout: 2000, force: true }) } catch { await h.evaluate((e) => { e.value = '' }).catch(() => {}) }
-      }
-      if (!passwords.length) await page.waitForTimeout(1500)
-      return { status: passwords.length ? 'sent' : 'username_sent', site: origin, stayed: stayed.length > 0 }
-    } catch (err) {
-      // Never leaves a typed password behind, nor says what went wrong in words
-      // that could hold it.
-      for (const h of passwords ?? []) await h.evaluate((e) => { e.value = '' }).catch(() => {})
-      return { status: 'failed' }
+      for (const form of await frame.$$('form')) forms.push({ frame, form, fields: await fieldsOf(form, 'input') })
+      forms.push({ frame, form: null, fields: await fieldsOf(frame, 'input:not(form *)') })
+    } catch { /* gone meanwhile */ }
+  }
+  let elsewhere = ''
+  const here = forms.filter((f) => {
+    const origin = originIn(f.frame.url())
+    if (sites.includes(origin)) return true
+    if (f.fields.some((x) => x.type === 'password')) elsewhere = elsewhere || origin
+    return false
+  })
+  const withPassword = here.filter((f) => f.fields.some((x) => x.type === 'password')).map((f) => {
+    const passwords = f.fields.filter((x) => x.type === 'password')
+    const current = passwords.some((x) => x.hint.includes('current-password'))
+    const fresh = passwords.some((x) => x.hint.includes('new-password'))
+    return { ...f, passwords, change: (current && fresh) || passwords.length > 2, signup: !current && (fresh || passwords.length > 1),
+      // The form the agent has filled in is the one it means; else the one for signing in.
+      rank: (f.fields.some((x) => x.type !== 'password' && x.value.trim()) ? 4 : 0) + (current ? 2 : 0) + (!fresh && passwords.length === 1 ? 1 : 0) }
+  }).sort((a, b) => b.rank - a.rank)
+  let chosen = withPassword.find((f) => !f.change) ?? withPassword[0]
+  if (chosen?.change) return { status: 'password_change', site: originIn(chosen.frame.url()) }
+  if (!chosen) {
+    // A page that asks for the username first. An address alone may be for a newsletter.
+    const signIn = /log-?_?in|sign-?_?(in|up)|auth|sso|session|account|identity|password|register/i
+    for (const f of here) {
+      const about = f.form ? `${await attr(f.form, 'action')} ${await attr(f.form, 'id')} ${await attr(f.form, 'class')} ${await attr(f.form, 'name')}` : ''
+      if (/newsletter|subscri|search/i.test(about)) continue
+      const name = f.fields.find((x) => x.hint.includes('username')) ?? f.fields.find((x) => /user|login|identifier/i.test(x.name)) ??
+        (signIn.test(about) || signIn.test(f.frame.url().replace(/^\w+:\/\/[^/]*/, '')) ? f.fields.find((x) => x.type === 'email' || NAMED.test(x.name)) : undefined)
+      if (name) { chosen = { ...f, passwords: [], name }; break }
     }
   }
-  return elsewhere ? { status: 'wrong_site', site: elsewhere } : { status: 'no_form' }
+  if (!chosen) return elsewhere ? { status: 'wrong_site', site: elsewhere } : { status: 'no_form' }
+
+  const { frame, form, fields, passwords, signup } = chosen
+  const origin = originIn(frame.url())
+  try {
+    const button = await buttonOf(form)
+    const target = await targetOf(frame, form, button)
+    if (!sites.includes(target)) return { status: 'wrong_target', site: target || origin }
+    const before = passwords.length ? fields.slice(0, fields.indexOf(passwords[0])).filter((x) => x.type !== 'password') : []
+    const others = fields.filter((x) => x.type !== 'password')
+    const name = chosen.name ?? others.find((x) => x.hint.includes('username')) ?? others.find((x) => x.type === 'email' || x.hint.includes('email')) ??
+      others.find((x) => NAMED.test(x.name)) ?? before.at(-1)
+    // Signing up, what the agent wrote stays.
+    if (name && name.value !== username && !(signup && (name.value || others.some((x) => x.value === username)))) await type(name.h, username)
+    for (const { h } of passwords) await type(h, password)
+    try {
+      if (button) await button.click({ timeout: 5000, noWaitAfter: true })
+      else await (passwords.at(-1) ?? name).h.press('Enter', { timeout: 5000, noWaitAfter: true })
+    } catch { /* the page may be gone already; what stayed is cleared below */ }
+    const holds = async (h) => { try { return await h.isVisible() && await h.inputValue({ timeout: 1000 }) !== '' } catch { return false } }
+    let stayed = passwords
+    for (let i = 0; stayed.length && i < 32; i++) {
+      await page.waitForTimeout(250)
+      const still = []
+      for (const p of stayed) if (await holds(p.h)) still.push(p)
+      stayed = still
+    }
+    await clear()
+    if (!passwords.length) await page.waitForTimeout(1500)
+    return { status: passwords.length ? 'sent' : 'username_sent', site: origin, stayed: stayed.length > 0 }
+  } catch (err) {
+    // Never leaves a typed password behind, nor says what went wrong in words that
+    // could hold it.
+    await clear()
+    return { status: 'failed' }
+  }
+
+  async function type(h, text) {
+    if (!sites.includes(originIn(frame.url()))) throw new Error('the page moved on')
+    await h.fill(text, { timeout: 5000 })
+  }
+  async function clear() {
+    for (const { h } of passwords) {
+      try { await h.fill('', { timeout: 1000, force: true }) } catch { await h.evaluate((e) => { e.value = '' }).catch(() => {}) }
+    }
+  }
 }
 
 export const fillCode = (login) => `async (page) => { ${fillLogin.toString()}; return await fillLogin(page, ${JSON.stringify(login)}) }`
@@ -157,6 +240,8 @@ export function fillResult(message) {
 export function startProxy({ command, args, socketPath, input = process.stdin, output = process.stdout, env = process.env }) {
   const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'inherit'], env })
   const hidden = []
+  const outputDir = args.includes('--output-dir') ? args[args.indexOf('--output-dir') + 1] : ''
+  let since = 0
   const own = new Map()
   let ready = false
   let held = null // the harness's lines while a login is being typed in
@@ -165,7 +250,13 @@ export function startProxy({ command, args, socketPath, input = process.stdin, o
   const toChild = (line) => child.stdin.write(line + '\n')
 
   createInterface({ input }).on('line', (line) => {
-    if (held) return held.push(line)
+    if (held) {
+      // An answer to what Playwright MCP asked (roots/list, before its first tool) is
+      // what it waits for; everything else waits for the login.
+      let m
+      try { m = JSON.parse(line) } catch { /* waits */ }
+      if (m?.id === undefined || m.method) return held.push(line)
+    }
     toChild(line)
     if (line.includes('notifications/initialized')) ready = true
   }).on('close', () => child.stdin.end())
@@ -177,12 +268,14 @@ export function startProxy({ command, args, socketPath, input = process.stdin, o
         if (done) return done(m)
       } catch { /* not one of ours */ }
     }
+    if (hidden.length && outputDir) redactFiles(outputDir, hidden, since, linksIn(line))
     output.write(redactLine(line, hidden) + '\n')
   })
   child.stdin.on('error', () => {})
 
   async function signIn(login) {
     if (!ready) return { status: 'no_page' }
+    since ||= Date.now() - 1000
     for (const s of spellings(login.password)) if (!hidden.includes(s)) hidden.push(s)
     hidden.sort((a, b) => b.length - a.length)
     held = []
@@ -222,7 +315,10 @@ export function startProxy({ command, args, socketPath, input = process.stdin, o
       } catch {
         return conn.end('{"status":"bad_request"}\n')
       }
-      queue = queue.then(() => signIn(login)).catch(() => ({ status: 'failed' })).then((r) => { conn.end(JSON.stringify(r) + '\n') })
+      // Nobody waits any more for one whose turn came too late.
+      let gone = false
+      conn.on('close', () => { gone = true })
+      queue = queue.then(() => (gone ? { status: 'failed' } : signIn(login))).catch(() => ({ status: 'failed' })).then((r) => { conn.end(JSON.stringify(r) + '\n') })
     })
   })
   server.on('error', (err) => console.error(`login-proxy: no sign-ins: ${err.message}`))

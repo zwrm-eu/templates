@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, statSync } from 'node:fs'
+import { mkdtempSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { createInterface } from 'node:readline'
 import { test } from 'node:test'
-import { fillCode, fillResult, HIDDEN, parseLogin, redactLine, spellings, startProxy } from '../login-proxy.mjs'
+import { fillCode, fillResult, HIDDEN, parseLogin, redactFiles, redactLine, spellings, startProxy } from '../login-proxy.mjs'
 
 const LOGIN = { sites: ['https://shop.example'], username: 'hedi@example.com', password: 'a"b<c>&d e/12' }
 const line = (text) => JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text }] } })
@@ -82,4 +82,18 @@ test('a login goes to the browser, its answer to agentd, and nothing of it to th
   assert.equal(JSON.parse(lines[1]).id, 2)
   assert.ok(lines[1].includes(HIDDEN))
   assert.ok(!lines.join('').includes('zwrm-login-'))
+})
+
+test('files written since the login lose the password, others stay', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'login-'))
+  const file = (name, text, age = 0) => {
+    writeFileSync(path.join(dir, name), text)
+    if (age) utimesSync(path.join(dir, name), new Date(Date.now() - age), new Date(Date.now() - age))
+    return () => readFileSync(path.join(dir, name), 'utf8')
+  }
+  const page = file('page.yml', 'x secret y')
+  const old = file('old.yml', 'secret', 60_000)
+  const image = file('a.png', 'secret')
+  redactFiles(dir, ['secret'], Date.now() - 5000)
+  assert.deepEqual([page(), old(), image()], [`x ${HIDDEN} y`, 'secret', 'secret'])
 })
