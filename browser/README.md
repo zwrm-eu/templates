@@ -96,6 +96,20 @@ printf %s "http://user:pass@proxy.example.com:8080" | zwrm agent secrets set BRO
 - Only the browser routes per site, not the agent's shell.
 - Needs zwrm v0.31.0+ on every host (the egress gateway).
 
+## Saved logins
+
+An agent can keep logins of its own (agent page → Logins, or its `save_login`
+tool) and sign in with them (`use_login`): zwrm types the username and password
+into the open page and sends the form, and the agent never gets the password.
+
+- It is only typed into a page of one of the login's sites.
+- It is taken out of what the browser tools answer afterwards, and cleared from
+  its field if the page keeps it.
+- An agent has a shell on the same computer as its browser, so this keeps
+  passwords out of chats and from the model provider, not from an agent set on
+  getting at them. Keep the organization's own passwords on connections instead.
+- Needs a platform with `use_login`; without it nothing changes.
+
 ## Notes
 
 - Use `performance-2x` or larger. Chromium renders in software (no GPU), and
