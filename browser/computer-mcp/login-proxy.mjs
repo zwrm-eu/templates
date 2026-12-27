@@ -168,11 +168,12 @@ async function fillLogin(page, { sites, username, password }) {
   if (!chosen) {
     // A page that asks for the username first. An address alone may be for a newsletter.
     const signIn = /log-?_?in|sign-?_?(in|up)|auth|sso|session|account|identity|password|register/i
+    const signInHost = /^https?:\/\/(log-?in|sign-?in|auth|sso|accounts?|idp?)\./i
     for (const f of here) {
       const about = f.form ? `${await attr(f.form, 'action')} ${await attr(f.form, 'id')} ${await attr(f.form, 'class')} ${await attr(f.form, 'name')}` : ''
       if (/newsletter|subscri|search/i.test(about)) continue
       const name = f.fields.find((x) => x.hint.includes('username')) ?? f.fields.find((x) => /user|login|identifier/i.test(x.name)) ??
-        (signIn.test(about) || signIn.test(f.frame.url().replace(/^\w+:\/\/[^/]*/, '')) ? f.fields.find((x) => x.type === 'email' || NAMED.test(x.name)) : undefined)
+        (signIn.test(about) || signInHost.test(f.frame.url()) || signIn.test(f.frame.url().replace(/^\w+:\/\/[^/]*/, '')) ? f.fields.find((x) => x.type === 'email' || NAMED.test(x.name)) : undefined)
       if (name) { chosen = { ...f, passwords: [], name }; break }
     }
   }
@@ -215,12 +216,22 @@ async function fillLogin(page, { sites, username, password }) {
 
   async function type(h, text) {
     if (!sites.includes(originIn(frame.url()))) throw new Error('the page moved on')
-    await h.fill(text, { timeout: 5000 })
+    await put(h, text)
   }
   async function clear() {
     for (const { h } of passwords) {
-      try { await h.fill('', { timeout: 1000, force: true }) } catch { await h.evaluate((e) => { e.value = '' }).catch(() => {}) }
+      await put(h, '').catch(() => {})
     }
+  }
+  // Into the field itself. Playwright's fill() types into whatever has the focus, and a
+  // page around the login's frame can take that.
+  async function put(h, text) {
+    await h.evaluate((e, value) => {
+      e.focus()
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(e, value)
+      e.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true }))
+      e.dispatchEvent(new Event('change', { bubbles: true }))
+    }, text)
   }
 }
 
