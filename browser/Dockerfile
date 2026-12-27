@@ -64,11 +64,13 @@ COPY bin/zwrm-browser-mcp /usr/local/bin/
 COPY mcp.d/ /etc/zwrm/mcp.d/
 # The desktop this image offers the dashboard's live view (zwrm-eu/zwrm#1680).
 COPY desktop.json /etc/zwrm/desktop.json
+# Where zwrm hands over a login to type into the browser (use_login).
+COPY browser-login.json /etc/zwrm/browser-login.json
 # Sites known to refuse datacenter networks: routed through BROWSER_PROXY when
 # the agent has one (the agent adds more with its `network` tools).
 COPY proxy-sites.json /etc/zwrm/browser/proxy-sites.json
 RUN chmod 755 /usr/local/bin/zwrm-browser-mcp /etc/zwrm /etc/zwrm/mcp.d \
-    && chmod 755 /etc/zwrm/browser && chmod 644 /etc/zwrm/mcp.d/*.json /etc/zwrm/desktop.json /etc/zwrm/browser/proxy-sites.json
+    && chmod 755 /etc/zwrm/browser && chmod 644 /etc/zwrm/mcp.d/*.json /etc/zwrm/desktop.json /etc/zwrm/browser-login.json /etc/zwrm/browser/proxy-sites.json
 
 USER agent
 

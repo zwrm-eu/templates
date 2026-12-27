@@ -44,4 +44,6 @@ else
     echo "zwrm-browser-mcp: the site router did not start; browsing without per-site proxy routing" >&2
 fi
 
-exec /usr/local/bin/playwright-mcp --user-data-dir "$PROFILE" $MODE $PROXY "$@"
+# login-proxy.mjs types in the logins zwrm keeps for the agent (its use_login
+# tool) and takes their passwords out of what the browser tools answer.
+exec /usr/local/bin/node /opt/zwrm-computer-mcp/login-proxy.mjs /usr/local/bin/playwright-mcp --user-data-dir "$PROFILE" $MODE $PROXY "$@"
